@@ -8,9 +8,6 @@ import { COMMANDS, PROVIDER_SETTING, VENDOR_ID } from './ids.ts';
 import type { ProviderRegistry } from './provider/registry.ts';
 import { messageOf } from './util/errors.ts';
 
-/** How many numbered names to try before giving up on a vendor that already has each of them. */
-const MAX_GROUP_ATTEMPTS = 10;
-
 /** What the host says when a group of that name already exists for the vendor. */
 const GROUP_EXISTS = /already exists/i;
 
@@ -64,15 +61,51 @@ async function addProvider({ store, log }: CommandContext): Promise<void> {
 		return;
 	}
 
-	try {
-		await addGroup(picked.name, picked.id, apiKey.trim(), baseUrl.trim() || undefined);
+	await nameAndAdd({ picked, apiKey: apiKey.trim(), baseUrl: baseUrl.trim() || undefined, log });
+}
 
-		void vscode.window.showInformationMessage(
-			`${picked.name} added. Pick its models from the model picker.`,
-		);
-	} catch (error) {
-		log.error(`Could not add ${picked.id}: ${messageOf(error)}`);
-		void vscode.window.showErrorMessage(`Could not add ${picked.name}: ${messageOf(error)}`);
+interface Submission {
+	readonly picked: SelectableProvider;
+	readonly apiKey: string;
+	readonly baseUrl: string | undefined;
+	readonly log: vscode.LogOutputChannel;
+}
+
+/**
+ * Ask for a name, and add the group under it.
+ *
+ * The name comes last because it is the only answer the host can reject after everything else is
+ * settled. Asking for it last means a rejection costs one more name rather than one more round of
+ * provider, key and endpoint.
+ */
+async function nameAndAdd({ picked, apiKey, baseUrl, log }: Submission): Promise<void> {
+	const taken = new Set<string>();
+
+	for (;;) {
+		const name = await promptForName(picked, taken);
+		if (name === undefined) {
+			return;
+		}
+
+		try {
+			await addGroup(name, picked.id, apiKey, baseUrl);
+
+			void vscode.window.showInformationMessage(
+				`${name} added. Pick its models from the model picker.`,
+			);
+
+			return;
+		} catch (error) {
+			if (!GROUP_EXISTS.test(messageOf(error))) {
+				log.error(`Could not add ${picked.id}: ${messageOf(error)}`);
+				void vscode.window.showErrorMessage(`Could not add ${picked.name}: ${messageOf(error)}`);
+
+				return;
+			}
+
+			// Known only after the attempt, so the next prompt can reject it without submitting.
+			taken.add(name);
+		}
 	}
 }
 
@@ -96,6 +129,70 @@ async function promptForProvider(catalog: Catalog): Promise<SelectableProvider |
 }
 
 /**
+ * Ask what to call this group.
+ *
+ * The name is the only thing that tells two setups of one provider apart: the model picker reads
+ * `vendor/name/model`, and fills the group name into a model's detail when the provider supplies
+ * none.
+ *
+ * @param taken Names already refused by the host, so this run can be rejected outright.
+ * @returns The answer, or `undefined` when the user cancelled. An empty answer keeps the provider's
+ *   name.
+ */
+async function promptForName(
+	provider: SelectableProvider,
+	taken: ReadonlySet<string>,
+): Promise<string | undefined> {
+	const suggestion = suggestName(provider.name, taken);
+
+	const answer = await vscode.window.showInputBox({
+		title: `Name for this ${provider.name} setup`,
+		prompt:
+			taken.size === 0
+				? 'Shown in the model picker. Leave empty to use the provider name.'
+				: `That name is taken. “${suggestion}” is free, or type another.`,
+		value: suggestion,
+		ignoreFocusOut: true,
+		validateInput: (value) => {
+			const name = nameOf(provider, value);
+
+			// The host composes `vendor/name/model` from it, so a slash would split the name in two.
+			if (name.includes('/')) {
+				return 'A name cannot contain a slash.';
+			}
+
+			return taken.has(name) ? 'A setup with this name already exists.' : undefined;
+		},
+	});
+
+	return answer === undefined ? undefined : nameOf(provider, answer);
+}
+
+/**
+ * The name to offer, preferring one the host has not refused yet.
+ *
+ * Numbered rather than blank so that a rejection is one keystroke to recover from, while the number
+ * stays visible and editable — the host is never left to pick a name on the user's behalf.
+ */
+function suggestName(preferred: string, taken: ReadonlySet<string>): string {
+	if (!taken.has(preferred)) {
+		return preferred;
+	}
+
+	for (let suffix = 2; ; suffix += 1) {
+		const candidate = `${preferred} ${suffix}`;
+		if (!taken.has(candidate)) {
+			return candidate;
+		}
+	}
+}
+
+/** The name a submission would be filed under, which an empty answer leaves as the provider's. */
+function nameOf(provider: SelectableProvider, answer: string): string {
+	return answer.trim() || provider.name;
+}
+
+/**
  * Ask for the endpoint, requiring one when the catalog only publishes a template.
  *
  * @returns The answer, or `undefined` when the user cancelled. An empty answer means "use the
@@ -115,10 +212,10 @@ async function promptForBaseUrl(provider: SelectableProvider): Promise<string | 
 }
 
 /**
- * Write the group, numbering the name if the vendor already has one.
+ * Write the group under the name given.
  *
- * The host offers no way to read the groups already configured, so a taken name only shows up as a
- * rejection. Numbering is otherwise arbitrary: nothing in this extension reads the name back.
+ * A name the vendor already uses is refused here: the host offers no way to read the groups already
+ * configured, so nothing can check it before submitting.
  */
 async function addGroup(
 	name: string,
@@ -126,25 +223,13 @@ async function addGroup(
 	apiKey: string,
 	baseUrl: string | undefined,
 ): Promise<void> {
-	for (let attempt = 0; attempt < MAX_GROUP_ATTEMPTS; attempt += 1) {
-		try {
-			await vscode.commands.executeCommand('lm.addLanguageModelsProviderGroup', {
-				vendor: VENDOR_ID,
-				name: attempt === 0 ? name : `${name} ${attempt + 1}`,
-				[PROVIDER_SETTING]: providerId,
-				apiKey,
-				...(baseUrl === undefined ? {} : { baseUrl }),
-			});
-
-			return;
-		} catch (error) {
-			if (!GROUP_EXISTS.test(messageOf(error))) {
-				throw error;
-			}
-		}
-	}
-
-	throw new Error(`Every name tried for ${name} is already in use.`);
+	await vscode.commands.executeCommand('lm.addLanguageModelsProviderGroup', {
+		vendor: VENDOR_ID,
+		name,
+		[PROVIDER_SETTING]: providerId,
+		apiKey,
+		...(baseUrl === undefined ? {} : { baseUrl }),
+	});
 }
 
 /** Download the catalog and hand it to the providers, keeping the old one on failure. */
