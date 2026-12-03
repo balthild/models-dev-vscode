@@ -6,20 +6,92 @@ import type {
 	Tool,
 	ToolCall,
 } from '@earendil-works/pi-ai';
+import { shortHash } from '@earendil-works/pi-ai/utils/hash';
 import * as vscode from 'vscode';
 
 import type { NeutralModel } from '#/catalog/derive.ts';
 
 import { thinkingFromMetadata } from './reasoning.ts';
 
+/** The longest tool name the chat protocols this extension speaks accept. */
+const MAX_TOOL_NAME = 64;
+
 /** Convert the host's tools into the provider library's shape. */
-export function toWireTools(tools: readonly vscode.LanguageModelChatTool[] | undefined): Tool[] {
+export function toWireTools(
+	tools: readonly vscode.LanguageModelChatTool[] | undefined,
+	names: ReadonlyMap<string, string>,
+): Tool[] {
 	return (tools ?? []).map((tool) => ({
-		name: tool.name,
+		name: wireNameOf(tool.name, names),
 		description: tool.description,
 		// The host validates tool input against this schema before invoking it.
 		parameters: tool.inputSchema as Tool['parameters'],
 	}));
+}
+
+/**
+ * A tool name the provider accepts.
+ *
+ * Every OpenAI-family and Anthropic gateway caps a tool name at 64 characters and allows only
+ * `[A-Za-z0-9_-]`; the host imposes neither, and an MCP tool name easily overflows. An over-long
+ * name is shortened with a hash of the whole name rather than truncated, so two tools sharing a
+ * long prefix stay distinct and a tool keeps its name across turns.
+ */
+export function shortenToolName(name: string): string {
+	const sanitized = name.replace(/[^A-Za-z0-9_-]/g, '_');
+	if (sanitized.length <= MAX_TOOL_NAME) {
+		return sanitized;
+	}
+
+	const hash = shortHash(name);
+
+	return `${sanitized.slice(0, MAX_TOOL_NAME - hash.length - 1)}_${hash}`;
+}
+
+/**
+ * The name to send each of the host's tools under.
+ *
+ * Shortening alone is not injective — `a.b` and `a_b` sanitize alike — so a name already sent is
+ * re-shortened with a counter mixed into the hash.
+ */
+export function wireToolNames(
+	tools: readonly vscode.LanguageModelChatTool[] | undefined,
+): Map<string, string> {
+	const names = new Map<string, string>();
+	const taken = new Set<string>();
+
+	for (const tool of tools ?? []) {
+		let name = shortenToolName(tool.name);
+		for (let counter = 2; taken.has(name); counter++) {
+			name = shortenToolName(`${tool.name}~${counter}`);
+		}
+
+		names.set(tool.name, name);
+		taken.add(name);
+	}
+
+	return names;
+}
+
+/** The wire name of a host tool, shortened even when the tool is no longer offered. */
+function wireNameOf(hostName: string, names: ReadonlyMap<string, string>): string {
+	return names.get(hostName) ?? shortenToolName(hostName);
+}
+
+/**
+ * The host's name for a tool the provider called by the name it was sent under.
+ *
+ * @returns The original name, or `name` itself when no tool was sent under that wire name — a call
+ *   the model invented would otherwise be lost.
+ */
+export function fromWireToolName(name: string, names: ReadonlyMap<string, string>): string {
+	for (const [hostName, wireName] of names) {
+		if (wireName === name) {
+			return hostName;
+		}
+	}
+
+	return name;
 }
 
 /**
@@ -32,10 +104,13 @@ export function toWireTools(tools: readonly vscode.LanguageModelChatTool[] | und
  * the names are collected from the calls as the conversation is walked.
  *
  * @param model The model the request is for.
+ * @param names The wire name of each tool, so a replayed call and its result are named the same way
+ *   they were sent.
  */
 export function toWireMessages(
 	messages: readonly vscode.LanguageModelChatRequestMessage[],
 	model: NeutralModel,
+	names: ReadonlyMap<string, string>,
 ): Message[] {
 	const wire: Message[] = [];
 	const toolNames = new Map<string, string>();
@@ -43,11 +118,11 @@ export function toWireMessages(
 	for (const message of messages) {
 		for (const part of message.content) {
 			if (part instanceof vscode.LanguageModelToolCallPart) {
-				toolNames.set(part.callId, part.name);
+				toolNames.set(part.callId, wireNameOf(part.name, names));
 			}
 		}
 
-		const own = toWireMessage(message, model);
+		const own = toWireMessage(message, model, names);
 		if (own !== undefined) {
 			wire.push(own);
 		}
@@ -69,9 +144,10 @@ export function toWireMessages(
 function toWireMessage(
 	message: vscode.LanguageModelChatRequestMessage,
 	model: NeutralModel,
+	names: ReadonlyMap<string, string>,
 ): Message | undefined {
 	if (message.role !== vscode.LanguageModelChatMessageRole.User) {
-		return assistantMessage(message.content, model);
+		return assistantMessage(message.content, model, names);
 	}
 
 	const images = message.content.filter(isImagePart);
@@ -96,6 +172,7 @@ function toWireMessage(
 function assistantMessage(
 	parts: vscode.LanguageModelChatRequestMessage['content'],
 	model: NeutralModel,
+	names: ReadonlyMap<string, string>,
 ): Message {
 	const content: (TextContent | ThinkingContent | ToolCall)[] = [];
 
@@ -108,7 +185,7 @@ function assistantMessage(
 			content.push({
 				type: 'toolCall',
 				id: part.callId,
-				name: part.name,
+				name: wireNameOf(part.name, names),
 				arguments: asJsonObject(part.input),
 			});
 		} else {

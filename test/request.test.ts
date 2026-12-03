@@ -4,7 +4,7 @@ import { describe, test } from 'node:test';
 import * as vscode from 'vscode';
 
 import type { NeutralModel } from '#/catalog/derive.ts';
-import { toWireMessages } from '#/provider/request.ts';
+import { fromWireToolName, toWireMessages, wireToolNames } from '#/provider/request.ts';
 
 const MODEL: NeutralModel = {
 	id: 'example-model',
@@ -46,7 +46,7 @@ function assistant(content: readonly Part[]): vscode.LanguageModelChatRequestMes
 
 /** Every message the provider would receive, as the shape that reaches it. */
 function wire(messages: readonly vscode.LanguageModelChatRequestMessage[]) {
-	return toWireMessages(messages, MODEL);
+	return toWireMessages(messages, MODEL, new Map());
 }
 
 /**
@@ -227,4 +227,78 @@ describe('toWireMessages', () => {
 		assert.equal(first?.role === 'assistant' ? first.model : undefined, MODEL.id);
 		assert.equal(first?.role === 'assistant' ? first.provider : undefined, MODEL.api);
 	});
+
+	test('keeps a replayable tool name under the provider’s 64-character limit', () => {
+		// The name that failed in the wild: an MCP tool the host offers without any length cap.
+		const name = 'activate_fallback_mcp_github_mcp_se_add_reply_to_pull_request_comment_1';
+		const names = wireToolNames([tool(name)]);
+		const sent = names.get(name);
+
+		assert.ok(sent !== undefined);
+		assert.ok(sent.length <= 64, `${sent.length} characters`);
+		assert.match(sent, /^[A-Za-z0-9_-]+$/);
+		// Stable across turns, and distinct from another tool sharing the first 63 characters.
+		assert.equal(sent, wireToolNames([tool(name)]).get(name));
+		assert.notEqual(sent, wireToolNames([tool(`${name}x`)]).get(`${name}x`));
+	});
+
+	test('sends a replayed call and its result under the same shortened name', () => {
+		const name = 'activate_fallback_mcp_github_mcp_se_add_reply_to_pull_request_comment_1';
+		const names = wireToolNames([tool(name)]);
+		const messages = toWireMessages(
+			[
+				assistant([new vscode.LanguageModelToolCallPart('call_1', name, {})]),
+				user([new vscode.LanguageModelToolResultPart('call_1', [])]),
+			],
+			MODEL,
+			names,
+		);
+
+		const sentName = names.get(name);
+		const call = messages.find((entry) => entry.role === 'assistant');
+		const result = messages.find((entry) => entry.role === 'toolResult');
+
+		assert.equal(call?.role === 'assistant' ? call.content[0]?.type : undefined, 'toolCall');
+		assert.equal(
+			call?.role === 'assistant' && call.content[0]?.type === 'toolCall'
+				? call.content[0].name
+				: undefined,
+			sentName,
+		);
+		assert.equal(result?.role === 'toolResult' ? result.toolName : undefined, sentName);
+	});
+
+	test('names a tool call back to the host name it offered', () => {
+		const name = 'activate_fallback_mcp_github_mcp_se_add_reply_to_pull_request_comment_1';
+		const names = wireToolNames([tool(name)]);
+
+		assert.equal(fromWireToolName(names.get(name)!, names), name);
+		// A call the model invented names no tool, so there is nothing to translate it to.
+		assert.equal(fromWireToolName('invented_tool', names), 'invented_tool');
+	});
+
+	test('caps a replayed call to a tool that is no longer offered', () => {
+		// Switching models keeps the history, and the new one may not offer the tool the old one
+		// called.
+		const name = 'activate_fallback_mcp_github_mcp_se_add_reply_to_pull_request_comment_1';
+		const messages = toWireMessages(
+			[assistant([new vscode.LanguageModelToolCallPart('call_1', name, {})])],
+			MODEL,
+			wireToolNames([tool('other_tool')]),
+		);
+
+		const call = messages.find((entry) => entry.role === 'assistant');
+		const sent =
+			call?.role === 'assistant' && call.content[0]?.type === 'toolCall'
+				? call.content[0].name
+				: undefined;
+
+		assert.ok(sent !== undefined);
+		assert.ok(sent.length <= 64, `${sent.length} characters`);
+	});
 });
+
+/** A tool as the host offers it. */
+function tool(name: string): vscode.LanguageModelChatTool {
+	return { name, description: '', inputSchema: { type: 'object', properties: {} } };
+}

@@ -13,7 +13,7 @@ import type { Credentials } from './credentials.ts';
 import { credentialsOf } from './credentials.ts';
 import { toModelInformation } from './modelInfo.ts';
 import { reasoningMetadata, toThinkingLevel } from './reasoning.ts';
-import { toWireMessages, toWireTools } from './request.ts';
+import { fromWireToolName, toWireMessages, toWireTools, wireToolNames } from './request.ts';
 import { thinkingPartConstructor } from './thinking.ts';
 import { countTokens } from './tokenCount.ts';
 import { toWireModel } from './wireModel.ts';
@@ -133,9 +133,15 @@ export class CatalogChatProvider implements vscode.LanguageModelChatProvider, vs
 			baseUrl: listed.credentials.baseUrl ?? listed.model.baseUrl,
 		});
 		this.collection ??= buildCollection(this.options.vendor);
+		// Shared by the tools sent and every message replayed, so a call and its result are named
+		// the same way, and by the reporting side, so the host is told the name it offered.
+		const names = wireToolNames(options.tools);
 		const stream = this.collection.streamSimple(
 			wireModel,
-			{ messages: toWireMessages(messages, listed.model), tools: toWireTools(options.tools) },
+			{
+				messages: toWireMessages(messages, listed.model, names),
+				tools: toWireTools(options.tools, names),
+			},
 			{
 				apiKey: listed.credentials.apiKey,
 				reasoning: toThinkingLevel(readEffort(options)),
@@ -144,7 +150,7 @@ export class CatalogChatProvider implements vscode.LanguageModelChatProvider, vs
 		);
 
 		for await (const event of stream) {
-			report(event, progress, this.options.log);
+			report(event, progress, names, this.options.log);
 		}
 
 		const final = await stream.result();
@@ -203,6 +209,7 @@ function toAbortSignal(token: vscode.CancellationToken): AbortSignal {
 function report(
 	event: AssistantMessageEvent,
 	progress: vscode.Progress<vscode.LanguageModelResponsePart>,
+	names: ReadonlyMap<string, string>,
 	log: vscode.LogOutputChannel,
 ): void {
 	switch (event.type) {
@@ -228,7 +235,8 @@ function report(
 			progress.report(
 				new vscode.LanguageModelToolCallPart(
 					event.toolCall.id,
-					event.toolCall.name,
+					// The host looks the tool up by the name it offered, which is not the shortened one.
+					fromWireToolName(event.toolCall.name, names),
 					event.toolCall.arguments,
 				),
 			);

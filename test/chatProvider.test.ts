@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import type { NeutralModel } from '#/catalog/derive.ts';
 import type { EffortChoice } from '#/catalog/reasoning.ts';
 import { CatalogChatProvider } from '#/provider/chatProvider.ts';
+import { shortenToolName } from '#/provider/request.ts';
 
 const VENDOR = 'example';
 const PROVIDER_ID = 'example-provider';
@@ -132,6 +133,24 @@ function chunk(delta: Record<string, unknown>, finishReason: string | null = nul
 	})}`;
 }
 
+/** A stream whose only tool call is `name`, as the provider would send it back. */
+function toolCallStream(name: string): string {
+	return [
+		chunk({
+			role: 'assistant',
+			tool_calls: [
+				{ index: 0, id: 'call_1', type: 'function', function: { name, arguments: '{}' } },
+			],
+		}),
+		'',
+		chunk({}, 'tool_calls'),
+		'',
+		'data: [DONE]',
+		'',
+		'',
+	].join('\n');
+}
+
 function provider(): CatalogChatProvider {
 	return new CatalogChatProvider({
 		vendor: VENDOR,
@@ -166,11 +185,14 @@ function listOptions(
 }
 
 /** The options the host dispatches a request with; `modelConfiguration` is proposed as well. */
-function askOptions(effort?: EffortChoice): vscode.ProvideLanguageModelChatResponseOptions {
+function askOptions(
+	effort?: EffortChoice,
+	tools: readonly vscode.LanguageModelChatTool[] = [],
+): vscode.ProvideLanguageModelChatResponseOptions {
 	const modelConfiguration = effort === undefined ? {} : { reasoningEffort: effort };
 
 	return {
-		tools: [],
+		tools,
 		modelConfiguration,
 	} as unknown as vscode.ProvideLanguageModelChatResponseOptions;
 }
@@ -192,13 +214,14 @@ async function ask(
 	chat: CatalogChatProvider,
 	model: vscode.LanguageModelChatInformation,
 	effort?: EffortChoice,
+	tools: readonly vscode.LanguageModelChatTool[] = [],
 ): Promise<vscode.LanguageModelResponsePart[]> {
 	const parts: vscode.LanguageModelResponsePart[] = [];
 
 	await chat.provideLanguageModelChatResponse(
 		model,
 		[],
-		askOptions(effort),
+		askOptions(effort, tools),
 		{ report: (part) => parts.push(part) },
 		token(),
 	);
@@ -339,5 +362,40 @@ describe('CatalogChatProvider', () => {
 		assert.equal(call.name, 'read_file');
 		// Parsed, not the raw text: the host validates the input against the tool's schema.
 		assert.deepEqual(call.input, { path: 'src/main.ts' });
+	});
+
+	test('keeps a long tool name acceptable, and still reports the host its own', async () => {
+		// The name that failed in the wild: the host imposes no length cap, every OpenAI-family
+		// gateway does. Switching models into a history that already called it 400s the turn.
+		const hostName = 'activate_fallback_mcp_github_mcp_se_add_reply_to_pull_request_comment_1';
+		const tools: vscode.LanguageModelChatTool[] = [
+			{ name: hostName, description: '', inputSchema: { type: 'object', properties: {} } },
+		];
+		const chat = provider();
+		const { sent, restore } = interceptRequests(toolCallStream(shortenToolName(hostName)));
+
+		let parts: vscode.LanguageModelResponsePart[];
+		try {
+			parts = await ask(
+				chat,
+				list(chat, group({ baseUrl: 'https://one.test/v1' }))[0]!,
+				undefined,
+				tools,
+			);
+		} finally {
+			restore();
+		}
+
+		const sentTools = sent[0]?.body['tools'] as { function: { name: string } }[];
+		assert.equal(sentTools.length, 1);
+		const [sentName] = sentTools.map((tool) => tool.function.name);
+		assert.ok(sentName !== undefined && sentName.length <= 64, `${sentName?.length} characters`);
+
+		const call = parts.find(
+			(part): part is vscode.LanguageModelToolCallPart =>
+				part instanceof vscode.LanguageModelToolCallPart,
+		);
+		// The host can only look a tool up by the name it offered.
+		assert.equal(call?.name, hostName);
 	});
 });
