@@ -33,10 +33,22 @@ const MODEL: NeutralModel = {
 	},
 };
 
+/** The same model, under the catalog provider that requires a session header. */
+const OPENCODE: NeutralModel = {
+	...MODEL,
+	id: 'opencode-model',
+	name: 'OpenCode Model',
+	baseUrl: 'https://opencode.ai/inference/openai/v1',
+};
+
+/** Models keyed by the catalog provider that offers them, for `provider()`. */
+const DEFAULT_MODELS: Record<string, readonly NeutralModel[]> = { [PROVIDER_ID]: [MODEL] };
+
 /** One request the provider library made, reduced to what these tests are about. */
 interface SentRequest {
 	readonly url: string;
 	readonly authorization: string | undefined;
+	readonly headers: Headers;
 	readonly body: Record<string, unknown>;
 }
 
@@ -62,6 +74,7 @@ function interceptRequests(stream: string = STREAM): Interception {
 		sent.push({
 			url: request.url,
 			authorization: request.headers.get('authorization') ?? undefined,
+			headers: request.headers,
 			body: JSON.parse(await request.text()) as Record<string, unknown>,
 		});
 
@@ -151,10 +164,14 @@ function toolCallStream(name: string): string {
 	].join('\n');
 }
 
-function provider(): CatalogChatProvider {
+const OPENCODE_MODELS: Record<string, readonly NeutralModel[]> = { opencode: [OPENCODE] };
+
+function provider(
+	models: Record<string, readonly NeutralModel[]> = DEFAULT_MODELS,
+): CatalogChatProvider {
 	return new CatalogChatProvider({
 		vendor: VENDOR,
-		models: (providerId) => (providerId === PROVIDER_ID ? [MODEL] : []),
+		models: (providerId) => models[providerId] ?? [],
 		log: silentLog(),
 	});
 }
@@ -188,11 +205,13 @@ function listOptions(
 function askOptions(
 	effort?: EffortChoice,
 	tools: readonly vscode.LanguageModelChatTool[] = [],
+	modelOptions: Readonly<Record<string, unknown>> = {},
 ): vscode.ProvideLanguageModelChatResponseOptions {
 	const modelConfiguration = effort === undefined ? {} : { reasoningEffort: effort };
 
 	return {
 		tools,
+		modelOptions,
 		modelConfiguration,
 	} as unknown as vscode.ProvideLanguageModelChatResponseOptions;
 }
@@ -215,13 +234,14 @@ async function ask(
 	model: vscode.LanguageModelChatInformation,
 	effort?: EffortChoice,
 	tools: readonly vscode.LanguageModelChatTool[] = [],
+	modelOptions: Readonly<Record<string, unknown>> = {},
 ): Promise<vscode.LanguageModelResponsePart[]> {
 	const parts: vscode.LanguageModelResponsePart[] = [];
 
 	await chat.provideLanguageModelChatResponse(
 		model,
 		[],
-		askOptions(effort, tools),
+		askOptions(effort, tools, modelOptions),
 		{ report: (part) => parts.push(part) },
 		token(),
 	);
@@ -397,5 +417,87 @@ describe('CatalogChatProvider', () => {
 		);
 		// The host can only look a tool up by the name it offered.
 		assert.equal(call?.name, hostName);
+	});
+
+	test('sends the OpenCode session header, stable for one conversation', async () => {
+		const chat = provider(OPENCODE_MODELS);
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ provider: 'opencode' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+		} finally {
+			restore();
+		}
+
+		assert.deepEqual(
+			sent.map((request) => request.headers.get('x-opencode-session')),
+			['conversation-1', 'conversation-1'],
+		);
+	});
+
+	test('keeps conversations apart on the OpenCode session header', async () => {
+		const chat = provider(OPENCODE_MODELS);
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ provider: 'opencode' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-2' });
+		} finally {
+			restore();
+		}
+
+		assert.notEqual(
+			sent[0]?.headers.get('x-opencode-session'),
+			sent[1]?.headers.get('x-opencode-session'),
+		);
+	});
+
+	test('still sends the OpenCode session header when the host names no conversation', async () => {
+		// A direct `vscode.lm` call carries no conversation id, but the header is mandatory.
+		const chat = provider(OPENCODE_MODELS);
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ provider: 'opencode' }));
+			await ask(chat, model!);
+		} finally {
+			restore();
+		}
+
+		const sessionId = sent[0]?.headers.get('x-opencode-session');
+		assert.ok(sessionId !== undefined && sessionId !== '', 'a session id is required');
+	});
+
+	test('keeps the OpenCode session header off other providers', async () => {
+		// Every other gateway would at best ignore an unknown header, and some log or reject it.
+		const chat = provider();
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ baseUrl: 'https://one.test/v1' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+		} finally {
+			restore();
+		}
+
+		assert.equal(sent[0]?.headers.get('x-opencode-session'), null);
+	});
+
+	test('treats an endpoint on opencode.ai as OpenCode whatever the group is called', async () => {
+		// A group reaching OpenCode through a relay still gets the header the endpoint requires.
+		const chat = provider();
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ baseUrl: 'https://opencode.ai/inference/openai/v1' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+		} finally {
+			restore();
+		}
+
+		assert.equal(sent[0]?.headers.get('x-opencode-session'), 'conversation-1');
 	});
 });
