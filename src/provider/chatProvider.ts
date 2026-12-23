@@ -14,7 +14,7 @@ import { credentialsOf } from './credentials.ts';
 import { toModelInformation } from './modelInfo.ts';
 import { reasoningMetadata, toThinkingLevel } from './reasoning.ts';
 import { fromWireToolName, toWireMessages, toWireTools, wireToolNames } from './request.ts';
-import { OPENCODE_SESSION_HEADER, openCodeSessionId } from './session.ts';
+import { sessionHeader } from './session.ts';
 import { thinkingPartConstructor } from './thinking.ts';
 import { countTokens } from './tokenCount.ts';
 import { toWireModel } from './wireModel.ts';
@@ -133,8 +133,8 @@ export class CatalogChatProvider implements vscode.LanguageModelChatProvider, vs
 			apiKey: listed.credentials.apiKey,
 			baseUrl: listed.credentials.baseUrl ?? listed.model.baseUrl,
 		});
-		// OpenCode requires a per-conversation routing header; other providers must not get it.
-		const sessionId = openCodeSessionId(
+		// Providers that pin or require a per-conversation header get it; others must not.
+		const headers = sessionHeader(
 			{ provider: listed.credentials.provider, baseUrl: wireModel.baseUrl },
 			options,
 		);
@@ -152,7 +152,7 @@ export class CatalogChatProvider implements vscode.LanguageModelChatProvider, vs
 				apiKey: listed.credentials.apiKey,
 				reasoning: toThinkingLevel(readEffort(options)),
 				signal: toAbortSignal(token),
-				...(sessionId === undefined ? {} : { headers: { [OPENCODE_SESSION_HEADER]: sessionId } }),
+				...(headers === undefined ? {} : { headers }),
 			},
 		);
 

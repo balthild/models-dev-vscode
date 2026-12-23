@@ -41,6 +41,14 @@ const OPENCODE: NeutralModel = {
 	baseUrl: 'https://opencode.ai/inference/openai/v1',
 };
 
+/** The same model, under the second catalog provider that requires a session header. */
+const COMMAND_CODE: NeutralModel = {
+	...MODEL,
+	id: 'commandcode-model',
+	name: 'Command Code Model',
+	baseUrl: 'https://api.commandcode.ai/provider/v1',
+};
+
 /** Models keyed by the catalog provider that offers them, for `provider()`. */
 const DEFAULT_MODELS: Record<string, readonly NeutralModel[]> = { [PROVIDER_ID]: [MODEL] };
 
@@ -165,6 +173,9 @@ function toolCallStream(name: string): string {
 }
 
 const OPENCODE_MODELS: Record<string, readonly NeutralModel[]> = { opencode: [OPENCODE] };
+const COMMAND_CODE_MODELS: Record<string, readonly NeutralModel[]> = {
+	commandcode: [COMMAND_CODE],
+};
 
 function provider(
 	models: Record<string, readonly NeutralModel[]> = DEFAULT_MODELS,
@@ -484,6 +495,7 @@ describe('CatalogChatProvider', () => {
 		}
 
 		assert.equal(sent[0]?.headers.get('x-opencode-session'), null);
+		assert.equal(sent[0]?.headers.get('commandcode-session-id'), null);
 	});
 
 	test('treats an endpoint on opencode.ai as OpenCode whatever the group is called', async () => {
@@ -499,5 +511,55 @@ describe('CatalogChatProvider', () => {
 		}
 
 		assert.equal(sent[0]?.headers.get('x-opencode-session'), 'conversation-1');
+		assert.equal(sent[0]?.headers.get('commandcode-session-id'), null);
+	});
+
+	test('sends the Command Code session header, stable for one conversation', async () => {
+		const chat = provider(COMMAND_CODE_MODELS);
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ provider: 'commandcode' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-2' });
+		} finally {
+			restore();
+		}
+
+		assert.deepEqual(
+			sent.map((request) => request.headers.get('commandcode-session-id')),
+			['conversation-1', 'conversation-2'],
+		);
+		assert.equal(sent[0]?.headers.get('x-opencode-session'), null);
+	});
+
+	test('still sends the Command Code session header when the host names no conversation', async () => {
+		const chat = provider(COMMAND_CODE_MODELS);
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ provider: 'commandcode' }));
+			await ask(chat, model!);
+		} finally {
+			restore();
+		}
+
+		const sessionId = sent[0]?.headers.get('commandcode-session-id');
+		assert.ok(sessionId !== undefined && sessionId !== '', 'a session id is required');
+	});
+
+	test('treats an endpoint on api.commandcode.ai as Command Code whatever the group is called', async () => {
+		const chat = provider();
+		const { sent, restore } = interceptRequests();
+
+		try {
+			const [model] = list(chat, group({ baseUrl: 'https://api.commandcode.ai/provider/v1' }));
+			await ask(chat, model!, undefined, [], { _conversationId: 'conversation-1' });
+		} finally {
+			restore();
+		}
+
+		assert.equal(sent[0]?.headers.get('commandcode-session-id'), 'conversation-1');
+		assert.equal(sent[0]?.headers.get('x-opencode-session'), null);
 	});
 });
